@@ -359,34 +359,14 @@ def _coerce_float(value: Any, fallback: Optional[float]) -> Optional[float]:
         return fallback
 
 
-def _call_groq_json(prompt_payload: Dict[str, Any], api_key: str, model: str, timeout: int = 15) -> Dict[str, Any]:
+def _call_groq_raw(system_prompt: str, prompt_payload: Dict[str, Any], api_key: str, model: str, timeout: int = 15) -> Dict[str, Any]:
     body = json.dumps({
         "model": model,
         "temperature": 0.1,
         "response_format": {"type": "json_object"},
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are an expert technical recruiter evaluating a candidate's resume and application "
-                    "answers against a Job Description (JD). Respond ONLY with valid JSON matching this schema: "
-                    '{"matchScore": int (0-100), "matchedSkills": [str], "missingSkills": [str], '
-                    '"totalExperienceYears": number|null, "relevantExperienceYears": number|null, '
-                    '"experienceFit": "Strong fit"|"Exceeds target"|"Close fit"|"Below range"|"Not specified", '
-                    '"locationFit": "Aligned"|"Relocation / Domestic"|"Different location"|"Unspecified", '
-                    '"noticeFit": "Within window"|"Slightly longer"|"Long notice"|"Unspecified", '
-                    '"aiSummary": str (2-3 concise sentences for HR), '
-                    '"strengths": [str] (2-4 concrete highlights), '
-                    '"concerns": [str] (1-4 gaps or risks to verify), '
-                    '"interviewQuestions": [str] (2-3 tailored screening questions)}. '
-                    "Match semantic equivalents (e.g., Postgres/PostgreSQL, K8s/Kubernetes, JS/JavaScript). "
-                    "Do not invent skills or experience not present in the resume or answers."
-                ),
-            },
-            {
-                "role": "user",
-                "content": json.dumps(prompt_payload, ensure_ascii=False),
-            },
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)},
         ],
     }).encode("utf-8")
     req = urllib.request.Request(
@@ -403,6 +383,92 @@ def _call_groq_json(prompt_payload: Dict[str, Any], api_key: str, model: str, ti
         raw = json.loads(resp.read().decode("utf-8"))
     content = raw["choices"][0]["message"]["content"]
     return json.loads(content)
+
+
+def _call_groq_json(prompt_payload: Dict[str, Any], api_key: str, model: str, timeout: int = 15) -> Dict[str, Any]:
+    system_prompt = (
+        "You are an expert technical recruiter evaluating a candidate's resume and application "
+        "answers against a Job Description (JD). Respond ONLY with valid JSON matching this schema: "
+        '{"matchScore": int (0-100), "extractedSkills": [str] (up to 25 technical/domain skills found in resume), '
+        '"matchedSkills": [str], "missingSkills": [str], '
+        '"totalExperienceYears": number|null, "relevantExperienceYears": number|null, '
+        '"experienceFit": "Strong fit"|"Exceeds target"|"Close fit"|"Below range"|"Not specified", '
+        '"locationFit": "Aligned"|"Relocation / Domestic"|"Different location"|"Unspecified", '
+        '"noticeFit": "Within window"|"Slightly longer"|"Long notice"|"Unspecified", '
+        '"aiSummary": str (2-3 concise sentences for HR), '
+        '"strengths": [str] (2-4 concrete highlights), '
+        '"concerns": [str] (1-4 gaps or risks to verify), '
+        '"interviewQuestions": [str] (2-3 tailored screening questions)}. '
+        "Match semantic equivalents (e.g., Postgres/PostgreSQL, K8s/Kubernetes, JS/JavaScript). "
+        "Do not invent skills or experience not present in the resume or answers."
+    )
+    return _call_groq_raw(system_prompt, prompt_payload, api_key, model, timeout=timeout)
+
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(r"(?:\+?91[\s-]?)?[6-9]\d{9}\b|\+\d{1,3}[\s-]?\d{6,14}\b")
+
+
+def extract_candidate_profile_from_resume(
+    resume_bytes: bytes,
+    filename: str = "",
+    groq_api_key: str = "",
+    groq_model: str = "",
+) -> Dict[str, Any]:
+    """Extracts candidate identity, experience, and skills from a resume via Groq AI with regex fallback."""
+    resume_text = extract_text_from_bytes(resume_bytes, filename)
+    clean_text = re.sub(r"\s+", " ", resume_text).strip()
+    corpus = _normalize_text(clean_text)
+    fallback_skills = [skill for skill in KNOWN_SKILLS if _skill_in_corpus(skill, corpus)][:25]
+
+    email_m = _EMAIL_RE.search(clean_text)
+    phone_m = _PHONE_RE.search(clean_text)
+    timeline = analyze_resume_timeline(resume_text)
+    stem = re.sub(r"[_\-.]+", " ", Path(filename or "Candidate").stem).strip()
+    fallback_name = re.sub(r"\b(resume|cv|updated|final)\b", "", stem, flags=re.IGNORECASE).strip(" -_") or "Uploaded Candidate"
+
+    profile: Dict[str, Any] = {
+        "fullName": fallback_name[:120],
+        "email": email_m.group(0).lower() if email_m else "",
+        "mobile": re.sub(r"\s+", "", phone_m.group(0)) if phone_m else "",
+        "currentLocation": "",
+        "totalExperience": f"{timeline['parsedExperienceYears']} years" if timeline.get("parsedExperienceYears") is not None else "",
+        "skills": fallback_skills,
+        "detectedPan": extract_pan_from_text(resume_text),
+        "extractionProvider": "rule-based",
+    }
+
+    api_key = (groq_api_key or os.environ.get("GROQ_API_KEY", "")).strip()
+    model = (groq_model or os.environ.get("GROQ_MODEL", "")).strip() or DEFAULT_GROQ_MODEL
+    if not api_key or not clean_text:
+        return profile
+
+    system_prompt = (
+        "Extract structured candidate details from this resume text. Respond ONLY with valid JSON: "
+        '{"fullName": str, "email": str, "mobile": str, "currentLocation": str, '
+        '"totalExperience": str (e.g. "3.5 years" or ""), '
+        '"skills": [str] (up to 25 concrete technical, tool, and domain skills from the resume)}. '
+        "Leave unknown fields as empty string. Do not invent information."
+    )
+    try:
+        ai = _call_groq_raw(system_prompt, {"filename": filename, "resumeText": resume_text[:9000]}, api_key, model)
+        if str(ai.get("fullName") or "").strip():
+            profile["fullName"] = str(ai["fullName"]).strip()[:120]
+        if str(ai.get("email") or "").strip() and "@" in str(ai["email"]):
+            profile["email"] = str(ai["email"]).strip().lower()[:180]
+        if str(ai.get("mobile") or "").strip():
+            profile["mobile"] = str(ai["mobile"]).strip()[:30]
+        if str(ai.get("currentLocation") or "").strip():
+            profile["currentLocation"] = str(ai["currentLocation"]).strip()[:120]
+        if str(ai.get("totalExperience") or "").strip():
+            profile["totalExperience"] = str(ai["totalExperience"]).strip()[:40]
+        ai_skills = _clean_str_list(ai.get("skills"), limit=25)
+        if ai_skills:
+            profile["skills"] = ai_skills
+        profile["extractionProvider"] = "groq"
+    except Exception as exc:
+        logger.warning("Groq profile extraction failed (%s), using regex fallback", exc)
+    return profile
 
 
 def _compute_rule_based_match_score(
@@ -507,6 +573,8 @@ def _compute_rule_based_match_score(
     activation_status = str(overrides.get("activationStatus") or "").strip() or timeline["activationStatus"]
     inactive_since = overrides.get("inactiveSince") if "inactiveSince" in overrides else timeline["inactiveSince"]
 
+    extracted_skills = [skill for skill in KNOWN_SKILLS if _skill_in_corpus(skill, corpus)][:25]
+
     return {
         "matchScore": total_score,
         "detectedPan": detected_pan,
@@ -514,6 +582,7 @@ def _compute_rule_based_match_score(
             "skillsPct": skills_pct,
             "meetsBenchmark": total_score >= BENCHMARK_SCORE,
             "benchmark": BENCHMARK_SCORE,
+            "extractedSkills": extracted_skills,
             "matchedSkills": matched_skills,
             "missingSkills": missing_skills,
             "experienceFit": exp_fit,
@@ -590,6 +659,9 @@ def compute_match_score(
         score = min(100, max(0, score))
 
         md = dict(baseline["matchDetails"])
+        extracted = _clean_str_list(ai.get("extractedSkills"), limit=25)
+        if extracted:
+            md["extractedSkills"] = extracted
         matched = _clean_str_list(ai.get("matchedSkills"), limit=20)
         missing = _clean_str_list(ai.get("missingSkills"), limit=20)
         if matched or missing:

@@ -631,3 +631,37 @@ def test_compute_match_score_groq_ai_and_fallback(monkeypatch, tmp_path):
     fb_res = scoring.compute_match_score(app_data, job_data, resume_file, groq_api_key="test-key")
     assert fb_res["matchDetails"]["analysisProvider"] == "rule-based"
     assert "Python" in fb_res["matchDetails"]["matchedSkills"]
+
+
+def test_hr_bulk_upload_resumes(tmp_path):
+    from pathlib import Path
+    app = create_app(
+        secret=SECRET,
+        state_path=tmp_path / "state.json",
+        jobs_seed=Path(__file__).resolve().parent.parent / "data" / "sample_jobs.json",
+        admin_key=ADMIN_KEY,
+    )
+    client = TestClient(app)
+    jobs = client.get("/hr-admin/jobs", headers=admin_headers()).json()["items"]
+    job_id = jobs[0]["id"]
+
+    # Build a minimal valid PDF and an invalid .txt file
+    pdf_bytes = b"%PDF-1.4\n(Asha Mehta Python FastAPI PostgreSQL a@example.com +91 9876543210)\n%%EOF"
+    res = client.post(
+        "/hr-admin/applications/upload-resumes",
+        data={"jobId": job_id},
+        files=[
+            ("resumes", ("asha_mehta_resume.pdf", pdf_bytes, "application/pdf")),
+            ("resumes", ("bad_notes.txt", b"not a pdf", "text/plain")),
+        ],
+        headers=admin_headers(),
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["uploadedCount"] == 1
+    assert body["failedCount"] == 1
+    ok_item = next(r for r in body["results"] if r["ok"])
+    assert ok_item["applicationRef"].startswith("HS-HR-")
+    assert "Python" in ok_item["extractedSkills"]
+    bad_item = next(r for r in body["results"] if not r["ok"])
+    assert "PDF or DOCX" in bad_item["error"]

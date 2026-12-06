@@ -186,3 +186,15 @@ export function getIntegrationHealth(auth) {
 export function syncCandidatePortal(auth) {
   return request('/hr-admin/sync-candidate-portal', auth, { method: 'POST' });
 }
+
+export function uploadCandidateResumes(jobId, files, auth) {
+  const formData = new FormData();
+  formData.append('jobId', jobId);
+  files.forEach((file) => {
+    formData.append('resumes', file);
+  });
+  return request('/hr-admin/applications/upload-resumes', auth, {
+    method: 'POST',
+    body: formData,
+  });
+}

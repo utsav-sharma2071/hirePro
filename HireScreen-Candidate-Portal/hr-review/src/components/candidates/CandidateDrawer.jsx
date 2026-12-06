@@ -232,6 +232,11 @@ export default function CandidateDrawer({
                       </h2>
                       <StatusBadge status={detail.hrStatus} />
                       <MatchScoreBadge score={detail.matchScore} showBenchmarkTag />
+                      {detail.source === 'HR Upload' && (
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-caption text-[11px] font-semibold">
+                          HR Upload
+                        </span>
+                      )}
                     </div>
                     <p className="font-body-medium text-body-medium text-on-surface-variant mt-0.5">
                       {detail.jobTitle || detail.jobId}
@@ -617,6 +622,24 @@ export default function CandidateDrawer({
                       </div>
                     </div>
                   </div>
+
+                  {(matchDetails.extractedSkills || []).length > 0 && (
+                    <div className="mt-4 pt-3 border-t border-[#E2E8F0]">
+                      <span className="block font-caption text-caption font-semibold text-indigo-700 uppercase tracking-wider mb-1.5">
+                        All Identified Resume Skills ({matchDetails.extractedSkills.length})
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {matchDetails.extractedSkills.map((s) => (
+                          <span
+                            key={s}
+                            className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-caption text-caption"
+                          >
+                            {s}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {(matchDetails.aiSummary ||
                     (matchDetails.strengths || []).length > 0 ||

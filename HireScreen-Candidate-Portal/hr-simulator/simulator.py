@@ -13,6 +13,7 @@ The control page has no password: only run this on your own computer (the run co
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
@@ -34,7 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from hs_signing import NonceCache, SignatureError, verify_request
-from scoring import BENCHMARK_SCORE, compute_match_score, parse_jd_document
+from scoring import BENCHMARK_SCORE, compute_match_score, extract_candidate_profile_from_resume, parse_jd_document
 
 HERE = Path(__file__).resolve().parent
 HR_STATUSES = ["New", "On Hold", "Shortlisted", "Interview Scheduled", "Selected", "Rejected", "Not Selected"]
@@ -1009,6 +1011,7 @@ def create_app(
                     "receivedAt": application.get("receivedAt", ""),
                     "statusChangedAt": application.get("statusChangedAt", ""),
                     "resumeName": application.get("resumeName", "resume"),
+                    "source": application.get("source", "Candidate Portal"),
                     "notesCount": len(notes),
                 })
         items.sort(key=lambda item: item["receivedAt"], reverse=True)
@@ -1195,6 +1198,159 @@ def create_app(
                 if isinstance(ref, str) and _update_application_status(ref, status, note, changed_by=user["name"]):
                     updated.append(ref)
         return {"updated": updated, "count": len(updated), "hrStatus": status}
+
+    @app.post("/hr-admin/applications/upload-resumes")
+    async def hr_admin_upload_resumes(request: Request, user: Dict[str, Any] = Depends(require_hr_role)):
+        ct = request.headers.get("content-type", "")
+        if "multipart/form-data" not in ct.lower():
+            return error(400, "BAD_REQUEST", "Expected multipart/form-data with jobId and resumes.")
+        body = await request.body()
+        if len(body) > 55 * 1024 * 1024:
+            return error(413, "TOO_LARGE", "Total upload batch must be 55 MB or smaller.")
+        try:
+            message = BytesParser(policy=policy.default).parsebytes(
+                b"Content-Type: " + ct.encode("latin-1") + b"\r\n\r\n" + body
+            )
+        except Exception:
+            return error(400, "BAD_REQUEST", "Could not parse multipart upload.")
+
+        job_id = ""
+        file_parts = []
+        for part in message.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            if name == "jobId":
+                content = part.get_content()
+                job_id = (content.decode("utf-8", errors="ignore") if isinstance(content, bytes) else str(content)).strip()
+            elif name in ("resumes", "resume", "files", "file"):
+                file_parts.append(part)
+
+        if not job_id:
+            return error(400, "BAD_REQUEST", "Please select a job requisition.")
+        if not file_parts:
+            return error(400, "BAD_REQUEST", "Please attach at least one PDF or DOCX resume.")
+        if len(file_parts) > 20:
+            return error(400, "BAD_REQUEST", "You can upload up to 20 resumes per batch.")
+
+        with store.lock:
+            job_obj = store.job(job_id)
+        if job_obj is None:
+            return error(404, "JOB_NOT_FOUND", "Selected job requisition was not found.")
+
+        def _validate_upload(filename: str, data: bytes) -> Tuple[Optional[str], str]:
+            ext = os.path.splitext((filename or "").lower())[1]
+            if ext not in (".pdf", ".docx"):
+                return None, "Only PDF or DOCX files are supported."
+            if not data:
+                return None, "The uploaded file is empty."
+            if len(data) > 5 * 1024 * 1024:
+                return None, "Each resume must be 5 MB or smaller."
+            if ext == ".pdf":
+                return ("pdf", "") if data.startswith(b"%PDF-") else (None, "File does not look like a valid PDF.")
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    names = archive.namelist()
+                    if "word/document.xml" not in names or "word/vbaProject.bin" in names:
+                        raise zipfile.BadZipFile("invalid docx")
+                    if sum(info.file_size for info in archive.infolist()) > 100 * 1024 * 1024:
+                        raise zipfile.BadZipFile("too large")
+            except (zipfile.BadZipFile, ValueError, OSError):
+                return None, "File does not look like a valid DOCX."
+            return "docx", ""
+
+        results: List[Dict[str, Any]] = []
+        uploaded_count = 0
+        failed_count = 0
+
+        for part in file_parts:
+            orig_name = str(part.get_filename() or "resume.pdf")[:120]
+            raw = part.get_content()
+            file_bytes = raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
+            kind, err_msg = _validate_upload(orig_name, file_bytes)
+            if kind is None:
+                failed_count += 1
+                results.append({"fileName": orig_name, "ok": False, "error": err_msg})
+                continue
+
+            profile = extract_candidate_profile_from_resume(
+                file_bytes, orig_name, groq_api_key=groq_api_key, groq_model=groq_model
+            )
+            with store.lock:
+                seq = store.data["next_candidate"]
+                store.data["next_candidate"] += 1
+                ref = f"HS-HR-{seq}"
+                hr_id = f"SIM-{seq}"
+                stored = secrets.token_hex(16) + f".{kind}"
+                store.save_resume_bytes(stored, file_bytes)
+
+                email_addr = profile.get("email") or f"hr-upload-{seq}@unverified.local"
+                candidate_obj = {
+                    "fullName": profile.get("fullName") or "Uploaded Candidate",
+                    "email": email_addr,
+                    "mobile": profile.get("mobile") or "",
+                }
+                answers_obj = {
+                    "totalExperience": profile.get("totalExperience") or "",
+                    "currentLocation": profile.get("currentLocation") or "",
+                    "noticePeriod": "",
+                }
+                now = now_iso()
+                application = {
+                    "applicationRef": ref,
+                    "hrCandidateId": hr_id,
+                    "jobId": job_id,
+                    "candidate": candidate_obj,
+                    "answers": answers_obj,
+                    "appliedAt": now,
+                    "resumeFile": stored,
+                    "resumeName": orig_name,
+                    "source": "HR Upload",
+                    "uploadedBy": user.get("name", "HR"),
+                    "hrStatus": "New",
+                    "receivedAt": now,
+                    "statusChangedAt": now,
+                    "notes": [],
+                    "statusHistory": [{
+                        "hrStatus": "New",
+                        "changedAt": now,
+                        "note": f"Resume uploaded by {user.get('name', 'HR')}.",
+                    }],
+                }
+                store.data["applications"][ref] = application
+                _link_golden_record(application, pan=str(profile.get("detectedPan") or ""))
+                _score_application(application)
+                md = application.get("matchDetails") or {}
+                if not md.get("extractedSkills") and profile.get("skills"):
+                    md["extractedSkills"] = profile["skills"]
+                _record_activity(
+                    "application_received",
+                    f"{candidate_obj['fullName']} uploaded by {user.get('name', 'HR')}",
+                    f"{job_obj.get('title') or job_id} • Match {application.get('matchScore', 0)}%",
+                    ref=ref,
+                    actor=user.get("name", ""),
+                )
+                store.save()
+
+            uploaded_count += 1
+            results.append({
+                "fileName": orig_name,
+                "ok": True,
+                "applicationRef": ref,
+                "candidateName": candidate_obj["fullName"],
+                "email": email_addr,
+                "matchScore": int(application.get("matchScore", 0)),
+                "extractedSkills": md.get("extractedSkills") or [],
+                "matchedSkills": md.get("matchedSkills") or [],
+                "missingSkills": md.get("missingSkills") or [],
+                "analysisProvider": md.get("analysisProvider", "rule-based"),
+            })
+
+        return {
+            "jobId": job_id,
+            "jobTitle": job_obj.get("title", ""),
+            "uploadedCount": uploaded_count,
+            "failedCount": failed_count,
+            "results": results,
+        }
 
     @app.get("/hr-admin/applications/{ref}/resume")
     async def hr_admin_resume(ref: str, inline: bool = False, user: Dict[str, Any] = Depends(require_hr_auth)):

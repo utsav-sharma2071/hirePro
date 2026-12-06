@@ -12,6 +12,7 @@ import MatchScoreBadge from '../components/ui/MatchScoreBadge.jsx';
 import StatusBadge from '../components/ui/StatusBadge.jsx';
 import CandidateDrawer from '../components/candidates/CandidateDrawer.jsx';
 import MergeQueueModal from '../components/candidates/MergeQueueModal.jsx';
+import UploadResumesModal from '../components/candidates/UploadResumesModal.jsx';
 import ResumePreviewModal from '../components/applications/ResumePreviewModal.jsx';
 
 const DEFAULT_STATUS_LIST = HR_STATUSES.map((s) => s.label);
@@ -28,6 +29,7 @@ export default function Candidates() {
   const [pendingMerges, setPendingMerges] = useState(0);
   const [mergeItems, setMergeItems] = useState([]);
   const [mergeModalOpen, setMergeModalOpen] = useState(false);
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [resolvingMergeId, setResolvingMergeId] = useState('');
 
   const [search, setSearch] = useState(params.get('q') || '');
@@ -446,6 +448,17 @@ export default function Candidates() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {isHrRole && (
+            <Button
+              variant="secondary"
+              size="sm"
+              radius="lg"
+              iconLeft="upload_file"
+              onClick={() => setUploadModalOpen(true)}
+            >
+              Upload Resumes
+            </Button>
+          )}
           {isHrRole && (
             <Button
               variant={pendingMerges > 0 ? 'primary' : 'secondary'}
@@ -892,6 +905,25 @@ export default function Candidates() {
         fileName={detail?.resumeName || 'Candidate Resume'}
         onClose={() => setFullPreviewOpen(false)}
         onDownload={handleDownloadResume}
+      />
+
+      <UploadResumesModal
+        open={uploadModalOpen}
+        onClose={() => setUploadModalOpen(false)}
+        jobs={jobs}
+        defaultJobId={jobFilter}
+        onUpload={async (targetJobId, files) => {
+          const res = await hrApi.uploadCandidateResumes(targetJobId, files, auth);
+          await loadData({ silent: true });
+          if (res.uploadedCount > 0) {
+            setNotice(`Processed ${res.uploadedCount} uploaded resume(s) with AI screening.`);
+          }
+          return res;
+        }}
+        onSelectApplication={(ref) => {
+          setActiveRef(ref);
+          setDrawerOpen(true);
+        }}
       />
     </div>
   );
