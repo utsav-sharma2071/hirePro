@@ -73,9 +73,11 @@ def process_outbox(
             for item in due:
                 application = item.application
                 try:
-                    hr_id = client.submit_application(
-                        build_payload(application), resume_path(upload_dir, application.resume_stored_name)
-                    )
+                    target_path = resume_path(upload_dir, application.resume_stored_name)
+                    if application.resume_data is not None and not target_path.is_file():
+                        upload_dir.mkdir(parents=True, exist_ok=True)
+                        target_path.write_bytes(application.resume_data)
+                    hr_id = client.submit_application(build_payload(application), target_path)
                 except Exception as exc:
                     item.attempts += 1
                     item.last_error = str(exc)[:300]

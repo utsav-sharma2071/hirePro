@@ -2,7 +2,7 @@ from datetime import datetime
 import json
 from typing import List, Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, LargeBinary, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from .security import utcnow
@@ -129,6 +129,7 @@ class Application(Base):
     resume_original_name: Mapped[str] = mapped_column(String(120))  # cleaned, for display to HR only
     resume_kind: Mapped[str] = mapped_column(String(10))  # "pdf" or "docx"
     resume_size: Mapped[int] = mapped_column(Integer, default=0)
+    resume_data: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)  # persisted in DB for stateless hosts
     hr_candidate_id: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)  # HR's id, once HR has it
 
     account: Mapped[Account] = relationship()

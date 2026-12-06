@@ -1,8 +1,10 @@
 """Sending email over SMTP. Without SMTP settings (development) the email is printed in the server terminal."""
 import html
+import json
 import logging
 import smtplib
 import time
+import urllib.request
 from email.message import EmailMessage
 from typing import Callable, List, Optional, Protocol, Sequence, Tuple
 
@@ -113,7 +115,46 @@ class SmtpMailer:
         return results
 
 
+class ResendMailer:
+    """HTTPS-based email delivery via Resend API (works on hosts like Render that block SMTP ports)."""
+
+    def __init__(self, settings: Settings):
+        self._api_key = settings.resend_api_key
+        self._from = settings.smtp_from
+
+    def send(
+        self, to: str, subject: str, text: str, html_body: Optional[str] = None, bcc: Optional[str] = None
+    ) -> None:
+        payload: dict = {
+            "from": self._from,
+            "to": [to],
+            "subject": subject,
+            "text": text,
+        }
+        if html_body:
+            payload["html"] = html_body
+        if bcc:
+            clean_bcc = [addr.strip() for addr in bcc.split(",") if addr.strip()]
+            if clean_bcc:
+                payload["bcc"] = clean_bcc
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "HireScreen-Candidate/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"Resend API returned {resp.status}")
+
+
 def build_mailer(settings: Settings) -> Mailer:
+    if settings.resend_api_key:
+        return ResendMailer(settings)
     return SmtpMailer(settings) if settings.smtp_host else ConsoleMailer()
 
 

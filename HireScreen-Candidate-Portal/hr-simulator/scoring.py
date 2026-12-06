@@ -533,9 +533,14 @@ def compute_match_score(
     resume_path: Optional[Path],
     groq_api_key: str = "",
     groq_model: str = "",
+    resume_bytes: Optional[bytes] = None,
+    resume_filename: str = "",
 ) -> Dict[str, Any]:
     """Computes matchScore & matchDetails using Groq AI when configured, falling back to deterministic scoring."""
-    resume_text = extract_resume_text(resume_path)
+    if resume_bytes is not None:
+        resume_text = extract_text_from_bytes(resume_bytes, resume_filename or str(application.get("resumeName", "")))
+    else:
+        resume_text = extract_resume_text(resume_path)
     timeline = analyze_resume_timeline(resume_text)
     detected_pan = extract_pan_from_text(resume_text)
     baseline = _compute_rule_based_match_score(application, job, resume_text, timeline, detected_pan)

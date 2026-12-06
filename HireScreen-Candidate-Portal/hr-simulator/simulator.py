@@ -31,7 +31,7 @@ from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from hs_signing import NonceCache, SignatureError, verify_request
 from scoring import BENCHMARK_SCORE, compute_match_score, parse_jd_document
@@ -372,29 +372,24 @@ def _mask_pan(pan: str) -> str:
 
 
 class Store:
-    """All simulator data in one JSON file, saved after every change."""
+    """All simulator data in Neon PostgreSQL (when DATABASE_URL is set) or a local JSON file, saved after every change."""
 
-    def __init__(self, state_path: Path, jobs_seed: Path, resume_dir: Path):
+    def __init__(self, state_path: Path, jobs_seed: Path, resume_dir: Path, db_url: str = ""):
         self.path, self.resume_dir = state_path, resume_dir
+        self.db_url = self._normalize_db_url(db_url)
         self.lock = threading.RLock()
-        if state_path.exists():
+        if self.db_url:
+            self._init_pg()
+            loaded = self._load_pg_state()
+            if loaded is not None:
+                self.data = loaded
+            else:
+                self.data = self._default_data(jobs_seed, fallback_path=state_path)
+                self.save()
+        elif state_path.exists():
             self.data = json.loads(state_path.read_text(encoding="utf-8"))
         else:
-            jobs = json.loads(jobs_seed.read_text(encoding="utf-8")) if jobs_seed.exists() else []
-            self.data = {
-                "jobs": jobs,
-                "applications": {},
-                "candidates": {},
-                "mergeQueue": [],
-                "interviews": {},
-                "activity": [],
-                "emailLog": [],
-                "users": [],
-                "next_candidate": 1001,
-                "next_job": 901,
-                "next_interview": 1,
-                "next_golden": 1001,
-            }
+            self.data = self._default_data(jobs_seed)
             self.save()
         self.data.setdefault("candidates", {})
         self.data.setdefault("mergeQueue", [])
@@ -405,12 +400,128 @@ class Store:
         self.data.setdefault("next_interview", 1)
         self.data.setdefault("next_golden", 1001)
 
+    @staticmethod
+    def _normalize_db_url(url: str) -> str:
+        raw = (url or "").strip()
+        if raw.startswith("postgresql+psycopg://"):
+            return "postgresql://" + raw[len("postgresql+psycopg://"):]
+        if raw.startswith("postgres://"):
+            return "postgresql://" + raw[len("postgres://"):]
+        return raw if raw.startswith("postgresql://") else ""
+
+    @staticmethod
+    def _default_data(jobs_seed: Path, fallback_path: Optional[Path] = None) -> Dict[str, Any]:
+        if fallback_path is not None and fallback_path.exists():
+            try:
+                return json.loads(fallback_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        jobs = json.loads(jobs_seed.read_text(encoding="utf-8")) if jobs_seed.exists() else []
+        return {
+            "jobs": jobs,
+            "applications": {},
+            "candidates": {},
+            "mergeQueue": [],
+            "interviews": {},
+            "activity": [],
+            "emailLog": [],
+            "users": [],
+            "next_candidate": 1001,
+            "next_job": 901,
+            "next_interview": 1,
+            "next_golden": 1001,
+        }
+
+    def _pg_connect(self):
+        import psycopg
+        return psycopg.connect(self.db_url, autocommit=True)
+
+    def _init_pg(self) -> None:
+        with self._pg_connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hr_simulator_state (
+                    id INTEGER PRIMARY KEY,
+                    data JSONB NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hr_simulator_resumes (
+                    stored_name TEXT PRIMARY KEY,
+                    content BYTEA NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+
+    def _load_pg_state(self) -> Optional[Dict[str, Any]]:
+        with self._pg_connect() as conn:
+            row = conn.execute("SELECT data FROM hr_simulator_state WHERE id = 1").fetchone()
+            if row and isinstance(row[0], dict):
+                return row[0]
+            if row and isinstance(row[0], str):
+                return json.loads(row[0])
+        return None
+
     def save(self) -> None:
+        if self.db_url:
+            payload = json.dumps(self.data, ensure_ascii=False)
+            with self._pg_connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO hr_simulator_state (id, data, updated_at)
+                    VALUES (1, %s::jsonb, NOW())
+                    ON CONFLICT (id) DO UPDATE
+                    SET data = EXCLUDED.data, updated_at = NOW()
+                    """,
+                    (payload,),
+                )
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(self.data, handle, indent=2, ensure_ascii=False)
         os.replace(tmp, self.path)
+
+    def save_resume_bytes(self, stored_name: str, data: bytes) -> None:
+        if self.db_url:
+            with self._pg_connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO hr_simulator_resumes (stored_name, content)
+                    VALUES (%s, %s)
+                    ON CONFLICT (stored_name) DO UPDATE SET content = EXCLUDED.content
+                    """,
+                    (stored_name, data),
+                )
+        try:
+            self.resume_dir.mkdir(parents=True, exist_ok=True)
+            (self.resume_dir / stored_name).write_bytes(data)
+        except OSError:
+            if not self.db_url:
+                raise
+
+    def load_resume_bytes(self, stored_name: str) -> Optional[bytes]:
+        if not re.fullmatch(r"[0-9a-f]{32}\.(?:pdf|docx)", stored_name or ""):
+            return None
+        local_path = self.resume_dir / stored_name
+        if local_path.is_file():
+            try:
+                return local_path.read_bytes()
+            except OSError:
+                pass
+        if self.db_url:
+            with self._pg_connect() as conn:
+                row = conn.execute(
+                    "SELECT content FROM hr_simulator_resumes WHERE stored_name = %s",
+                    (stored_name,),
+                ).fetchone()
+                if row and row[0] is not None:
+                    return bytes(row[0])
+        return None
 
     def job(self, job_id: str) -> Optional[dict]:
         return next((j for j in self.data["jobs"] if str(j.get("id")) == str(job_id)), None)
@@ -434,8 +545,14 @@ def create_app(
     if len(secret) < 16:
         raise SystemExit("HR_SHARED_SECRET is missing or too short (min 16 characters). Copy .env.example to .env and set it "
                          "to the same value as in the candidate backend's .env.")
-    store = Store(state_path or HERE / "data" / "state.json", jobs_seed or HERE / "data" / "sample_jobs.json",
-                  (state_path.parent if state_path else HERE / "data") / "resumes")
+    neon_env = read_env_file(HERE.parent / ".env.local")
+    db_url = "" if state_path is not None else (env.get("DATABASE_URL") or neon_env.get("DATABASE_URL") or "").strip()
+    store = Store(
+        state_path or HERE / "data" / "state.json",
+        jobs_seed or HERE / "data" / "sample_jobs.json",
+        (state_path.parent if state_path else HERE / "data") / "resumes",
+        db_url=db_url,
+    )
     with store.lock:
         if not store.data.get("users"):
             store.data["users"] = [
@@ -604,8 +721,17 @@ def create_app(
     def _score_application(application: Dict[str, Any]) -> None:
         job = store.job(str(application.get("jobId", ""))) or {}
         stored_name = str(application.get("resumeFile", ""))
+        resume_bytes = store.load_resume_bytes(stored_name)
         resume_path = store.resume_dir / stored_name if re.fullmatch(r"[0-9a-f]{32}\.(?:pdf|docx)", stored_name) else None
-        scored = compute_match_score(application, job, resume_path, groq_api_key=groq_api_key, groq_model=groq_model)
+        scored = compute_match_score(
+            application,
+            job,
+            resume_path,
+            groq_api_key=groq_api_key,
+            groq_model=groq_model,
+            resume_bytes=resume_bytes,
+            resume_filename=stored_name,
+        )
         application["matchScore"] = scored["matchScore"]
         application["matchDetails"] = scored["matchDetails"]
         if scored.get("detectedPan"):
@@ -712,11 +838,10 @@ def create_app(
                 return {"hrCandidateId": existing["hrCandidateId"]}
             if store.job(payload.get("jobId")) is None:
                 return error(404, "JOB_NOT_FOUND", "No such job.")
-            store.resume_dir.mkdir(parents=True, exist_ok=True)
             resume_info = payload.get("resume") if isinstance(payload.get("resume"), dict) else {}
             suffix = ".docx" if resume_info.get("type") == "docx" else ".pdf"
             stored = secrets.token_hex(16) + suffix  # random name, never the candidate's file name
-            (store.resume_dir / stored).write_bytes(resume_bytes)
+            store.save_resume_bytes(stored, resume_bytes)
             hr_id = f"SIM-{store.data['next_candidate']}"
             store.data["next_candidate"] += 1
             now = now_iso()
@@ -1078,18 +1203,20 @@ def create_app(
             if application is None:
                 return error(404, "NOT_FOUND", "No such application.")
             stored_name = str(application.get("resumeFile", ""))
-            if not re.fullmatch(r"[0-9a-f]{32}\.(?:pdf|docx)", stored_name):
+            resume_bytes = store.load_resume_bytes(stored_name)
+            if resume_bytes is None:
                 return error(404, "NOT_FOUND", "The resume is unavailable.")
-            resume_path = store.resume_dir / stored_name
-            if not resume_path.is_file():
-                return error(404, "NOT_FOUND", "The resume is unavailable.")
-            filename = str(application.get("resumeName", "resume"))[:120]
+            filename = str(application.get("resumeName", "resume")).replace('"', "")[:120] or "resume"
             media_type = (
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                if resume_path.suffix == ".docx" else "application/pdf"
+                if stored_name.endswith(".docx") else "application/pdf"
             )
         disposition = "inline" if inline and media_type == "application/pdf" else "attachment"
-        return FileResponse(resume_path, media_type=media_type, filename=filename, content_disposition_type=disposition)
+        return Response(
+            content=resume_bytes,
+            media_type=media_type,
+            headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+        )
 
     @app.post("/hr-admin/applications/{ref}/status")
     async def hr_admin_set_status(ref: str, request: Request, user: Dict[str, Any] = Depends(require_hr_role)):

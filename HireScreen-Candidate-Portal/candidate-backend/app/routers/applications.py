@@ -81,6 +81,7 @@ def _create_application(
             resume_original_name=original_name,
             resume_kind=kind,
             resume_size=len(data),
+            resume_data=data,
         )
         db.add(application)
         db.flush()

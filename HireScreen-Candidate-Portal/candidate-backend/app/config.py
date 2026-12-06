@@ -59,6 +59,7 @@ class Settings:
     smtp_password: str = ""
     smtp_from: str = "HireScreen Careers <no-reply@localhost>"
     smtp_security: str = "starttls"
+    resend_api_key: str = ""
 
     # Job board (copy of HR jobs)
     job_location_keywords: Tuple[str, ...] = ()  # show only jobs whose main location contains one of these words; empty = all jobs
@@ -137,6 +138,7 @@ def load_settings(overrides: Optional[dict] = None, env_file: Optional[Path] = E
         smtp_password=env.get("SMTP_PASSWORD", ""),
         smtp_from=env.get("SMTP_FROM", "").strip() or "HireScreen Careers <no-reply@localhost>",
         smtp_security=(env.get("SMTP_SECURITY", "starttls").strip().lower() or "starttls"),
+        resend_api_key=env.get("RESEND_API_KEY", "").strip(),
         jobs_sync_minutes=_int(env, "JOBS_SYNC_MINUTES", 5),
         jobs_source_file=env.get("JOBS_SOURCE_FILE", "").strip() or "sample_hr_jobs.json",
         sync_admin_key=env.get("SYNC_ADMIN_KEY", "").strip(),
@@ -167,8 +169,8 @@ def load_settings(overrides: Optional[dict] = None, env_file: Optional[Path] = E
     elif settings.is_production and len(settings.secret_key) < 32:
         raise ConfigError("SECRET_KEY must be at least 32 characters in production")
 
-    if settings.is_production and not settings.smtp_host:
-        raise ConfigError("SMTP_HOST is required when APP_ENV=production")
+    if settings.is_production and not settings.smtp_host and not settings.resend_api_key:
+        raise ConfigError("SMTP_HOST or RESEND_API_KEY is required when APP_ENV=production")
 
     if settings.hr_base_url:
         if not settings.hr_base_url.lower().startswith(("http://", "https://")):
