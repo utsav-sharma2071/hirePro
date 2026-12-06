@@ -1,0 +1,31 @@
+# Local secrets and environment configuration
+.env
+.env.*
+!.env.example
+!.env.*.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.*.example
+
+# Local tooling and generated files
+.neon
+node_modules/
+**/node_modules/
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+dist/
+**/dist/
+
+# Local databases, uploads, and simulator runtime data
+*.db
+*.sqlite
+*.sqlite3
+candidate-backend/storage/
+hr-simulator/data/state.json
+hr-simulator/data/resumes/

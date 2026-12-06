@@ -1,0 +1,440 @@
+"""Pure-stdlib resume & JD text extraction, timeline/gap/activation analysis, and deterministic match scoring."""
+import io
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+BENCHMARK_SCORE = 85
+
+_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+KNOWN_SKILLS = (
+    "AWS", "Azure", "GCP", "Kubernetes", "EKS", "Docker", "Terraform", "Jenkins", "GitLab", "CI/CD",
+    "Python", "Java", "JavaScript", "TypeScript", "React", "Node.js", "FastAPI", "Django", "Spring Boot",
+    "Spring MVC", "Hibernate", "REST APIs", "GraphQL", "SQL", "PostgreSQL", "MySQL", "Oracle SQL", "PL/SQL",
+    "MongoDB", "Redis", "RabbitMQ", "Kafka", "ElasticSearch", "Prometheus", "Grafana", "Linux", "Bash",
+    "Machine Learning", "Deep Learning", "scikit-learn", "NLP", "PyTorch", "TensorFlow", "Data Visualization",
+    "Power BI", "Tableau", "SSIS", "ETL", "Data Integration", "Performance Tuning", "Manual Testing",
+    "Functional Testing", "Regression Testing", "Selenium", "Playwright", "Cypress", "Test Plan Creation",
+    "Bug Tracking", "SDLC", "Quality Assurance", "Tailwind CSS", "HTML", "CSS", "Figma", "Design Systems",
+    "User Research", "Prototyping", "Excel", "ATS", "Sourcing", "Interviewing", "Stakeholder Management",
+    "Network Security", "SIEM", "Firewalls", "IAM", "Microservices", "Git",
+)
+
+_PAN_RE = re.compile(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b")
+
+
+def _extract_docx_text(data: bytes) -> str:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            parts: List[str] = []
+            for name in archive.namelist():
+                if name.startswith("word/") and name.endswith(".xml"):
+                    root = ET.fromstring(archive.read(name))
+                    parts.extend(node.text for node in root.iter() if node.text)
+            return " ".join(parts)
+    except Exception:
+        return ""
+
+
+def _decode_pdf_literals(chunk: bytes) -> str:
+    text_parts: List[str] = []
+    for match in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", chunk):
+        raw = (
+            match.group(1)
+            .replace(rb"\n", b" ")
+            .replace(rb"\r", b" ")
+            .replace(rb"\t", b" ")
+            .replace(rb"\(", b"(")
+            .replace(rb"\)", b")")
+            .replace(rb"\\", b"\\")
+        )
+        decoded = raw.decode("latin-1", errors="ignore")
+        if any(ch.isalpha() or ch.isdigit() for ch in decoded):
+            text_parts.append(decoded)
+    return " ".join(text_parts)
+
+
+def _extract_pdf_text(data: bytes) -> str:
+    chunks: List[str] = []
+    for stream_match in re.finditer(rb"stream[\r\n]+(.*?)[\r\n]*endstream", data, flags=re.DOTALL):
+        stream_bytes = stream_match.group(1)
+        decompressed = None
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                decompressed = zlib.decompress(stream_bytes, wbits)
+                break
+            except Exception:
+                continue
+        target = decompressed if decompressed is not None else stream_bytes
+        lit = _decode_pdf_literals(target)
+        if lit:
+            chunks.append(lit)
+        elif decompressed is not None:
+            chunks.append(re.sub(rb"[^\x20-\x7e]+", b" ", decompressed).decode("ascii", errors="ignore"))
+
+    raw_plain = re.sub(rb"[^\x20-\x7e]+", b" ", data).decode("ascii", errors="ignore")
+    chunks.append(raw_plain)
+    return " ".join(chunks)
+
+
+def extract_text_from_bytes(data: bytes, filename: str = "") -> str:
+    lower = (filename or "").lower()
+    if lower.endswith(".docx"):
+        return _extract_docx_text(data)
+    if lower.endswith(".txt") or lower.endswith(".md"):
+        return data.decode("utf-8", errors="ignore")
+    return _extract_pdf_text(data)
+
+
+def extract_resume_text(resume_path: Optional[Path]) -> str:
+    if not resume_path or not resume_path.is_file():
+        return ""
+    try:
+        data = resume_path.read_bytes()
+    except OSError:
+        return ""
+    return extract_text_from_bytes(data, resume_path.name)
+
+
+def _normalize_text(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9+#./-]+", " ", (text or "").lower())
+    return f" {cleaned} "
+
+
+def _skill_variants(skill: str) -> List[str]:
+    raw = (skill or "").strip().lower()
+    if not raw:
+        return []
+    variants = {raw}
+    no_parens = re.sub(r"\([^)]*\)", " ", raw).strip()
+    if no_parens:
+        variants.add(no_parens)
+    for inside in re.findall(r"\(([^)]+)\)", raw):
+        for piece in re.split(r"[,/]", inside):
+            if piece.strip():
+                variants.add(piece.strip())
+    for piece in re.split(r"[/,]", no_parens):
+        if len(piece.strip()) >= 2:
+            variants.add(piece.strip())
+    return sorted(variants, key=len, reverse=True)
+
+
+def _skill_in_corpus(skill: str, corpus: str) -> bool:
+    for variant in _skill_variants(skill):
+        pattern = r"(?<![a-z0-9])" + re.escape(variant) + r"(?![a-z0-9])"
+        if re.search(pattern, corpus):
+            return True
+    return False
+
+
+def _parse_years(value: Any) -> Optional[float]:
+    match = re.search(r"(\d+(?:\.\d+)?)", str(value or ""))
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def _parse_range(value: Any) -> Tuple[Optional[float], Optional[float]]:
+    nums = [float(n) for n in re.findall(r"(\d+(?:\.\d+)?)", str(value or ""))]
+    if not nums:
+        return None, None
+    if len(nums) == 1:
+        return nums[0], nums[0] + 4.0
+    return min(nums[0], nums[1]), max(nums[0], nums[1])
+
+
+def _parse_days(value: Any) -> Optional[int]:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    if "immediate" in text:
+        return 0
+    match = re.search(r"(\d+)", text)
+    if not match:
+        return None
+    days = int(match.group(1))
+    if "month" in text:
+        days *= 30
+    return days
+
+
+def _ym_to_idx(year: int, month: int) -> int:
+    return year * 12 + (month - 1)
+
+
+def _idx_to_label(idx: int) -> str:
+    year, month = divmod(idx, 12)
+    names = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    return f"{names[month]} {year}"
+
+
+def _format_months(months: int) -> str:
+    if months <= 0:
+        return "0 mos"
+    yrs, rem = divmod(months, 12)
+    parts = []
+    if yrs:
+        parts.append(f"{yrs} yr" + ("s" if yrs != 1 else ""))
+    if rem:
+        parts.append(f"{rem} mo" + ("s" if rem != 1 else ""))
+    return " ".join(parts)
+
+
+def _parse_date_token(token: str, current_idx: int) -> Tuple[Optional[int], bool]:
+    t = token.strip().lower()
+    if t in ("present", "current", "now", "till date", "ongoing"):
+        return current_idx, True
+    m_month_year = re.match(r"^([a-z]+)\s+(\d{4})$", t)
+    if m_month_year and m_month_year.group(1) in _MONTHS:
+        return _ym_to_idx(int(m_month_year.group(2)), _MONTHS[m_month_year.group(1)]), False
+    m_num = re.match(r"^(\d{1,2})/(\d{4})$", t)
+    if m_num:
+        month = max(1, min(12, int(m_num.group(1))))
+        return _ym_to_idx(int(m_num.group(2)), month), False
+    m_year = re.match(r"^(\d{4})$", t)
+    if m_year:
+        return _ym_to_idx(int(m_year.group(1)), 1), False
+    return None, False
+
+
+def analyze_resume_timeline(text: str, now_dt: Optional[datetime] = None) -> Dict[str, Any]:
+    """Extracts work date ranges, career gaps (months/years), and activation status from resume text."""
+    now_dt = now_dt or datetime.now(timezone.utc)
+    current_idx = _ym_to_idx(now_dt.year, now_dt.month)
+
+    date_tok = r"(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:19|20)\d{2}|\d{1,2}/(?:19|20)\d{2}|(?:19|20)\d{2})"
+    end_tok = rf"(?:{date_tok}|present|current|now|till date|ongoing)"
+    range_re = re.compile(rf"({date_tok})\s*(?:-|–|—|to)\s*({end_tok})", flags=re.IGNORECASE)
+
+    intervals: List[Tuple[int, int, bool]] = []
+    for match in range_re.finditer(text or ""):
+        s_idx, _ = _parse_date_token(match.group(1), current_idx)
+        e_idx, is_present = _parse_date_token(match.group(2), current_idx)
+        if s_idx is not None and e_idx is not None and s_idx <= e_idx <= current_idx:
+            # Avoid absurd 50+ year spans (e.g. phone numbers or IDs)
+            if e_idx - s_idx <= 480 and s_idx >= _ym_to_idx(1980, 1):
+                intervals.append((s_idx, e_idx, is_present))
+
+    if not intervals:
+        return {
+            "parsedExperienceYears": None,
+            "careerGaps": [],
+            "careerGapsSummary": "None detected",
+            "totalGapMonths": 0,
+            "activationStatus": "Active",
+            "inactiveSince": None,
+        }
+
+    intervals.sort(key=lambda item: (item[0], item[1]))
+    merged: List[List[Any]] = []
+    for s_idx, e_idx, is_present in intervals:
+        if not merged or s_idx > merged[-1][1] + 1:
+            merged.append([s_idx, e_idx, is_present])
+        else:
+            merged[-1][1] = max(merged[-1][1], e_idx)
+            merged[-1][2] = merged[-1][2] or is_present
+
+    worked_months = sum(max(1, e - s + 1) for s, e, _ in merged)
+    parsed_years = round(worked_months / 12.0, 1)
+
+    gaps: List[Dict[str, Any]] = []
+    for i in range(1, len(merged)):
+        prev_end = merged[i - 1][1]
+        curr_start = merged[i][0]
+        gap_months = curr_start - prev_end - 1
+        if gap_months >= 2:
+            gaps.append({
+                "from": _idx_to_label(prev_end),
+                "to": _idx_to_label(curr_start),
+                "months": gap_months,
+                "label": _format_months(gap_months),
+            })
+
+    latest_end = merged[-1][1]
+    latest_present = bool(merged[-1][2])
+    months_since_last = current_idx - latest_end
+    if not latest_present and months_since_last >= 3:
+        activation_status = "Inactive"
+        inactive_since = _idx_to_label(latest_end)
+        gaps.append({
+            "from": inactive_since,
+            "to": "Present",
+            "months": months_since_last,
+            "label": _format_months(months_since_last),
+        })
+    else:
+        activation_status = "Active"
+        inactive_since = None
+
+    total_gap_months = sum(g["months"] for g in gaps)
+    gap_summary = f"{_format_months(total_gap_months)} ({len(gaps)} gap{'s' if len(gaps) != 1 else ''})" if gaps else "None detected"
+
+    return {
+        "parsedExperienceYears": parsed_years,
+        "careerGaps": gaps,
+        "careerGapsSummary": gap_summary,
+        "totalGapMonths": total_gap_months,
+        "activationStatus": activation_status,
+        "inactiveSince": inactive_since,
+    }
+
+
+def extract_pan_from_text(text: str) -> str:
+    match = _PAN_RE.search((text or "").upper())
+    return match.group(1) if match else ""
+
+
+def parse_jd_document(data: bytes, filename: str = "") -> Dict[str, Any]:
+    """Extracts clean description, skills, and experience range from an uploaded JD file."""
+    raw_text = extract_text_from_bytes(data, filename)
+    clean_text = re.sub(r"\s+", " ", raw_text).strip()
+    corpus = _normalize_text(clean_text)
+    skills = [skill for skill in KNOWN_SKILLS if _skill_in_corpus(skill, corpus)][:20]
+
+    exp_match = re.search(r"(\d+\s*(?:-|–|to)\s*\d+\s*years?|\d+\+\s*years?)", clean_text, flags=re.IGNORECASE)
+    experience = exp_match.group(1).title() if exp_match else ""
+
+    return {
+        "description": clean_text[:4000],
+        "skills": skills,
+        "experience": experience,
+        "extractedChars": len(clean_text),
+    }
+
+
+def compute_match_score(application: Dict[str, Any], job: Dict[str, Any], resume_path: Optional[Path]) -> Dict[str, Any]:
+    """Computes a 0-100 matchScore, 85% benchmark flag, experience split, career gaps, and activation status."""
+    answers = application.get("answers") if isinstance(application.get("answers"), dict) else {}
+    candidate = application.get("candidate") if isinstance(application.get("candidate"), dict) else {}
+    overrides = application.get("intelligenceOverrides") if isinstance(application.get("intelligenceOverrides"), dict) else {}
+
+    resume_text = extract_resume_text(resume_path)
+    timeline = analyze_resume_timeline(resume_text)
+    detected_pan = extract_pan_from_text(resume_text)
+
+    corpus_parts = [
+        resume_text,
+        " ".join(str(v) for v in answers.values() if v),
+        str(application.get("resumeName", "")),
+        str(candidate.get("fullName", "")),
+    ]
+    corpus = _normalize_text(" ".join(corpus_parts))
+
+    # 1. Skills match (60 points)
+    skills = [str(s).strip() for s in (job.get("skills") or []) if str(s).strip()]
+    matched_skills: List[str] = []
+    missing_skills: List[str] = []
+    for skill in skills:
+        if _skill_in_corpus(skill, corpus):
+            matched_skills.append(skill)
+        else:
+            missing_skills.append(skill)
+
+    if skills:
+        skills_pct = round(100 * len(matched_skills) / len(skills))
+        skills_pts = round(60 * len(matched_skills) / len(skills))
+    else:
+        skills_pct = 100
+        skills_pts = 55
+
+    # 2. Experience split & fit (25 points)
+    answer_years = _parse_years(answers.get("totalExperience"))
+    total_exp = _parse_years(overrides.get("totalExperienceYears"))
+    if total_exp is None:
+        total_exp = answer_years if answer_years is not None else timeline["parsedExperienceYears"]
+
+    relevant_exp = _parse_years(overrides.get("relevantExperienceYears"))
+    if relevant_exp is None and total_exp is not None:
+        # Estimate relevant tenure proportional to matched skills ratio (bounded cleanly)
+        ratio = max(0.35, skills_pct / 100.0) if skills else 0.85
+        relevant_exp = round(min(total_exp, total_exp * ratio), 1)
+
+    min_y, max_y = _parse_range(job.get("experience"))
+    if total_exp is None or min_y is None:
+        exp_pts = 15
+        exp_fit = "Not specified"
+    elif min_y <= total_exp <= (max_y or min_y):
+        exp_pts = 25
+        exp_fit = "Strong fit"
+    elif total_exp > (max_y or min_y):
+        exp_pts = 22
+        exp_fit = "Exceeds target"
+    elif min_y - total_exp <= 1.5:
+        exp_pts = 17
+        exp_fit = "Close fit"
+    else:
+        exp_pts = 8
+        exp_fit = "Below range"
+
+    # 3. Location & Notice fit (15 points)
+    job_loc = f"{job.get('location', '')} {job.get('locationShort', '')}".lower()
+    cand_loc = str(answers.get("currentLocation", "")).strip().lower()
+    loc_tokens = [tok for tok in re.split(r"[\s,/()-]+", job_loc) if len(tok) >= 3 and tok not in ("india", "hybrid", "site")]
+    if "remote" in job_loc or (cand_loc and any(tok in cand_loc for tok in loc_tokens)):
+        loc_pts = 8
+        loc_fit = "Aligned"
+    elif cand_loc and "india" in job_loc:
+        loc_pts = 6
+        loc_fit = "Relocation / Domestic"
+    elif not cand_loc:
+        loc_pts = 5
+        loc_fit = "Unspecified"
+    else:
+        loc_pts = 3
+        loc_fit = "Different location"
+
+    cand_days = _parse_days(answers.get("noticePeriod"))
+    max_notice_days = _parse_days(job.get("noticePeriod")) or 30
+    if cand_days is None:
+        notice_pts = 4
+        notice_fit = "Unspecified"
+    elif cand_days <= max_notice_days:
+        notice_pts = 7
+        notice_fit = "Within window"
+    elif cand_days <= max_notice_days + 15:
+        notice_pts = 4
+        notice_fit = "Slightly longer"
+    else:
+        notice_pts = 2
+        notice_fit = "Long notice"
+
+    total_score = min(100, max(0, skills_pts + exp_pts + loc_pts + notice_pts))
+    career_gaps_summary = str(overrides.get("careerGapsSummary") or "").strip() or timeline["careerGapsSummary"]
+    activation_status = str(overrides.get("activationStatus") or "").strip() or timeline["activationStatus"]
+    inactive_since = overrides.get("inactiveSince") if "inactiveSince" in overrides else timeline["inactiveSince"]
+
+    return {
+        "matchScore": total_score,
+        "detectedPan": detected_pan,
+        "matchDetails": {
+            "skillsPct": skills_pct,
+            "meetsBenchmark": total_score >= BENCHMARK_SCORE,
+            "benchmark": BENCHMARK_SCORE,
+            "matchedSkills": matched_skills,
+            "missingSkills": missing_skills,
+            "experienceFit": exp_fit,
+            "locationFit": loc_fit,
+            "noticeFit": notice_fit,
+            "totalExperienceYears": total_exp,
+            "relevantExperienceYears": relevant_exp,
+            "careerGaps": timeline["careerGaps"],
+            "careerGapsSummary": career_gaps_summary,
+            "totalGapMonths": timeline["totalGapMonths"],
+            "activationStatus": activation_status,
+            "inactiveSince": inactive_since,
+            "resumeTextDetected": len(resume_text.strip()) > 0,
+        },
+    }

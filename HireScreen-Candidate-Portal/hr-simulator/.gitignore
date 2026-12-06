@@ -1,0 +1,5 @@
+.venv/
+.env
+data/state.json
+data/resumes/
+__pycache__/

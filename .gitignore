@@ -1,0 +1,33 @@
+# Local environment files and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.*.example
+
+# Local editor state
+.vscode/
+
+# Dependencies, build output, and Python caches
+node_modules/
+**/node_modules/
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+dist/
+**/dist/
+
+# Local databases, uploads, and simulator runtime data
+*.db
+*.sqlite
+*.sqlite3
+HireScreen-Candidate-Portal/candidate-backend/storage/
+HireScreen-Candidate-Portal/hr-simulator/data/state.json
+HireScreen-Candidate-Portal/hr-simulator/data/resumes/
