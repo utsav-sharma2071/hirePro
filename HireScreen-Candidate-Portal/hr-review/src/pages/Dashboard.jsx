@@ -276,9 +276,15 @@ export default function Dashboard() {
                 </thead>
                 <tbody className="divide-y divide-[#E2E8F0]">
                   {pagedJobs.map((job) => (
-                    <tr key={job.id} className="hover:bg-surface-bright transition-colors">
+                    <tr
+                      key={job.id}
+                      onClick={() => navigate(`/jobs/${encodeURIComponent(job.id)}`)}
+                      className="hover:bg-surface-bright transition-colors cursor-pointer"
+                    >
                       <td className="py-3.5 px-4">
-                        <div className="font-body-medium text-body-medium text-on-surface font-semibold">{job.title}</div>
+                        <div className="font-body-medium text-body-medium text-on-surface font-semibold hover:text-primary transition-colors">
+                          {job.title}
+                        </div>
                         <div className="font-mono text-[11px] text-secondary mt-0.5">
                           {job.id} • {job.locationShort || job.location}
                         </div>
@@ -297,7 +303,8 @@ export default function Dashboard() {
                       </td>
                       <td className="py-3.5 px-4 text-right whitespace-nowrap">
                         <Link
-                          to={`/candidates?jobId=${encodeURIComponent(job.id)}`}
+                          to={`/jobs/${encodeURIComponent(job.id)}`}
+                          onClick={(e) => e.stopPropagation()}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-container-low hover:bg-surface-container text-primary-container font-caption text-caption font-medium transition-colors"
                         >
                           <span>Review</span>

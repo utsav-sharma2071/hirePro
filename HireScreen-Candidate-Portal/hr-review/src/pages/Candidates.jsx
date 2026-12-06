@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as hrApi from '../api/hrApi.js';
 import { useHrAuth } from '../context/HrAuthContext.jsx';
 import { downloadCsv } from '../utils/csvExport.js';
@@ -19,6 +19,7 @@ const DEFAULT_STATUS_LIST = HR_STATUSES.map((s) => s.label);
 export default function Candidates() {
   const { auth, isHrRole } = useHrAuth();
   const navigate = useNavigate();
+  const { jobId: routeJobId } = useParams();
   const [params, setParams] = useSearchParams();
 
   const [applications, setApplications] = useState([]);
@@ -31,7 +32,7 @@ export default function Candidates() {
 
   const [search, setSearch] = useState(params.get('q') || '');
   const [statusFilter, setStatusFilter] = useState(params.get('status') || '');
-  const [jobFilter, setJobFilter] = useState(params.get('jobId') || '');
+  const [jobFilter, setJobFilter] = useState(routeJobId || params.get('jobId') || '');
   const [matchFilter, setMatchFilter] = useState('');
   const [sortBy, setSortBy] = useState('match_desc');
 
@@ -56,7 +57,7 @@ export default function Candidates() {
   useEffect(() => {
     setSearch(params.get('q') || '');
     setStatusFilter(params.get('status') || '');
-    setJobFilter(params.get('jobId') || '');
+    setJobFilter(routeJobId || params.get('jobId') || '');
     const directRef = params.get('ref');
     if (directRef) {
       setActiveRef(directRef);
@@ -376,25 +377,72 @@ export default function Candidates() {
     { label: 'ON HOLD', value: counts.onHold, onClick: () => { setMatchFilter(''); setStatusFilter('On Hold'); updateFilterParam('status', 'On Hold'); }, active: statusFilter === 'On Hold' },
   ];
 
+  const selectedJob = useMemo(() => jobs.find((j) => j.id === jobFilter) || null, [jobs, jobFilter]);
+  const jobScopedCount = useMemo(
+    () => (jobFilter ? applications.filter((a) => a.jobId === jobFilter).length : applications.length),
+    [applications, jobFilter]
+  );
+
   return (
     <div className="flex flex-col w-full gap-5">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <nav aria-label="Breadcrumb" className="font-caption text-caption text-on-surface-variant mb-1.5">
-            <span>Home</span>
+          <nav aria-label="Breadcrumb" className="font-caption text-caption text-on-surface-variant mb-1.5 flex items-center flex-wrap">
+            <Link to="/dashboard" className="hover:text-primary transition-colors">
+              Home
+            </Link>
             <span className="mx-1.5 text-outline-variant">/</span>
-            <span className="text-on-surface font-medium">Candidates</span>
+            {routeJobId ? (
+              <>
+                <Link to="/jobs" className="hover:text-primary transition-colors">
+                  Jobs
+                </Link>
+                <span className="mx-1.5 text-outline-variant">/</span>
+                <span className="text-on-surface font-medium">{selectedJob ? selectedJob.id : routeJobId}</span>
+              </>
+            ) : (
+              <span className="text-on-surface font-medium">Candidates</span>
+            )}
           </nav>
           <div className="flex items-center gap-3 flex-wrap">
-            <h1 className="font-display text-display text-on-surface tracking-tight">Candidate Pipeline</h1>
+            <h1 className="font-display text-display text-on-surface tracking-tight">
+              {selectedJob ? selectedJob.title : 'Candidate Pipeline'}
+            </h1>
             <span className="px-2.5 py-0.5 rounded-full bg-surface-container text-primary font-badge text-badge font-semibold">
-              {applications.length} {applications.length === 1 ? 'Candidate' : 'Candidates'}
+              {jobScopedCount} {jobScopedCount === 1 ? 'Applicant' : 'Applicants'}
             </span>
           </div>
-          <p className="font-body-default text-body-default text-on-surface-variant mt-0.5">
-            Golden Record deduplication, 85% benchmark scoring, experience split, career gaps, and activation insights.
-          </p>
+          {selectedJob ? (
+            <div className="mt-1 space-y-1.5">
+              <p className="font-body-default text-body-default text-on-surface-variant">
+                {selectedJob.id} • {selectedJob.department} • {selectedJob.location}
+                {selectedJob.experience ? ` • ${selectedJob.experience}` : ''}
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(selectedJob.skills || []).slice(0, 8).map((skill) => (
+                  <span
+                    key={skill}
+                    className="px-2 py-0.5 rounded-full bg-surface-container-low border border-[#E2E8F0] font-caption text-[11px] text-on-surface-variant"
+                  >
+                    {skill}
+                  </span>
+                ))}
+                {routeJobId && (
+                  <Link
+                    to="/candidates"
+                    className="ml-1 font-caption text-caption font-medium text-primary hover:underline"
+                  >
+                    View all candidates →
+                  </Link>
+                )}
+              </div>
+            </div>
+          ) : (
+            <p className="font-body-default text-body-default text-on-surface-variant mt-0.5">
+              Golden Record deduplication, 85% benchmark scoring, experience split, career gaps, and activation insights.
+            </p>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -438,7 +486,14 @@ export default function Candidates() {
         <span className="font-caption text-caption text-secondary mr-1">Positions:</span>
         <button
           type="button"
-          onClick={() => { setJobFilter(''); updateFilterParam('jobId', ''); }}
+          onClick={() => {
+            if (routeJobId) {
+              navigate('/candidates');
+            } else {
+              setJobFilter('');
+              updateFilterParam('jobId', '');
+            }
+          }}
           className={`h-8 px-3 rounded-full border font-caption text-caption font-medium transition-colors ${
             !jobFilter
               ? 'bg-primary text-on-primary border-primary'
@@ -451,7 +506,14 @@ export default function Candidates() {
           <button
             key={j.id}
             type="button"
-            onClick={() => { setJobFilter(j.id); updateFilterParam('jobId', j.id); }}
+            onClick={() => {
+              if (routeJobId) {
+                navigate(`/jobs/${encodeURIComponent(j.id)}`);
+              } else {
+                setJobFilter(j.id);
+                updateFilterParam('jobId', j.id);
+              }
+            }}
             className={`h-8 px-3 rounded-full border font-caption text-caption font-medium transition-colors ${
               jobFilter === j.id
                 ? 'bg-primary text-on-primary border-primary'

@@ -24,6 +24,7 @@ export default function App() {
         >
           <Route path="/dashboard" element={<Dashboard />} />
           <Route path="/jobs" element={<JobRequisitions />} />
+          <Route path="/jobs/:jobId" element={<Candidates />} />
           <Route path="/candidates" element={<Candidates />} />
           <Route path="/interviews" element={<Interviews />} />
           <Route path="/sync" element={<PortalSync />} />
