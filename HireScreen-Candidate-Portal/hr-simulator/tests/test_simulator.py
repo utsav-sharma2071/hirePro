@@ -578,3 +578,56 @@ def test_golden_record_merge_queue_timeline_jd_parse_not_taken_and_rbac(client):
     assert blocked_iv.json()["code"] == "CANDIDATE_REJECTED"
     hr_headers = {"Authorization": f"Bearer {hr_login.json()['token']}"}
     assert client.post("/hr-admin/jobs", json={"title": "Allowed Role"}, headers=hr_headers).status_code == 200
+
+
+def test_compute_match_score_groq_ai_and_fallback(monkeypatch, tmp_path):
+    import urllib.error
+    import scoring
+
+    resume_file = tmp_path / "resume.txt"
+    resume_file.write_text("Senior Python FastAPI PostgreSQL engineer Jan 2021 - Present", encoding="utf-8")
+    app_data = {
+        "candidate": {"fullName": "Asha Mehta"},
+        "answers": {"totalExperience": "4 years", "currentLocation": "Bengaluru", "noticePeriod": "30 days"},
+        "resumeName": "resume.txt",
+    }
+    job_data = {
+        "title": "Backend Engineer",
+        "skills": ["Python", "FastAPI", "PostgreSQL", "Docker"],
+        "experience": "3-5 years",
+        "location": "Bengaluru, India",
+        "noticePeriod": "30 days",
+    }
+
+    monkeypatch.setattr(
+        scoring,
+        "_call_groq_json",
+        lambda payload, api_key, model: {
+            "matchScore": 88,
+            "matchedSkills": ["Python", "FastAPI", "PostgreSQL"],
+            "missingSkills": ["Docker"],
+            "totalExperienceYears": 4.2,
+            "relevantExperienceYears": 3.8,
+            "experienceFit": "Strong fit",
+            "locationFit": "Aligned",
+            "noticeFit": "Within window",
+            "aiSummary": "Strong backend engineer matching core Python/FastAPI stack.",
+            "strengths": ["4+ years Python & FastAPI"],
+            "concerns": ["Docker not explicitly mentioned"],
+            "interviewQuestions": ["How have you deployed FastAPI services?"],
+        },
+    )
+    ai_res = scoring.compute_match_score(app_data, job_data, resume_file, groq_api_key="test-key", groq_model="llama-3.3-70b-versatile")
+    assert ai_res["matchScore"] == 88
+    assert ai_res["matchDetails"]["meetsBenchmark"] is True
+    assert ai_res["matchDetails"]["analysisProvider"] == "groq"
+    assert ai_res["matchDetails"]["aiSummary"].startswith("Strong backend engineer")
+    assert ai_res["matchDetails"]["interviewQuestions"] == ["How have you deployed FastAPI services?"]
+
+    def _fail(*args, **kwargs):
+        raise urllib.error.URLError("timeout")
+
+    monkeypatch.setattr(scoring, "_call_groq_json", _fail)
+    fb_res = scoring.compute_match_score(app_data, job_data, resume_file, groq_api_key="test-key")
+    assert fb_res["matchDetails"]["analysisProvider"] == "rule-based"
+    assert "Python" in fb_res["matchDetails"]["matchedSkills"]

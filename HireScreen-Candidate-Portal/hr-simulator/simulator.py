@@ -429,6 +429,8 @@ def create_app(
     sync_admin_key = env.get("SYNC_ADMIN_KEY", "").strip()
     candidate_portal_url = env.get("CANDIDATE_PORTAL_URL", "http://localhost:5173").strip() or "http://localhost:5173"
     demo_password = env.get("HR_DEMO_PASSWORD", "HireScreen@123").strip() or "HireScreen@123"
+    groq_api_key = env.get("GROQ_API_KEY", "").strip()
+    groq_model = env.get("GROQ_MODEL", "").strip()
     if len(secret) < 16:
         raise SystemExit("HR_SHARED_SECRET is missing or too short (min 16 characters). Copy .env.example to .env and set it "
                          "to the same value as in the candidate backend's .env.")
@@ -603,7 +605,7 @@ def create_app(
         job = store.job(str(application.get("jobId", ""))) or {}
         stored_name = str(application.get("resumeFile", ""))
         resume_path = store.resume_dir / stored_name if re.fullmatch(r"[0-9a-f]{32}\.(?:pdf|docx)", stored_name) else None
-        scored = compute_match_score(application, job, resume_path)
+        scored = compute_match_score(application, job, resume_path, groq_api_key=groq_api_key, groq_model=groq_model)
         application["matchScore"] = scored["matchScore"]
         application["matchDetails"] = scored["matchDetails"]
         if scored.get("detectedPan"):

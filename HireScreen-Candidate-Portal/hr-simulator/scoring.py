@@ -1,6 +1,11 @@
-"""Pure-stdlib resume & JD text extraction, timeline/gap/activation analysis, and deterministic match scoring."""
+"""Pure-stdlib resume & JD text extraction, timeline/gap/activation analysis, and deterministic + Groq AI match scoring."""
 import io
+import json
+import logging
+import os
 import re
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -8,7 +13,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+logger = logging.getLogger("hr.scoring")
+
 BENCHMARK_SCORE = 85
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 
 _MONTHS = {
     "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
@@ -315,15 +324,87 @@ def parse_jd_document(data: bytes, filename: str = "") -> Dict[str, Any]:
     }
 
 
-def compute_match_score(application: Dict[str, Any], job: Dict[str, Any], resume_path: Optional[Path]) -> Dict[str, Any]:
-    """Computes a 0-100 matchScore, 85% benchmark flag, experience split, career gaps, and activation status."""
+def _clean_str_list(items: Any, limit: int = 12) -> List[str]:
+    if not isinstance(items, list):
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in items:
+        text = str(item or "").strip()
+        if text and text.lower() not in seen:
+            seen.add(text.lower())
+            out.append(text[:160])
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _coerce_float(value: Any, fallback: Optional[float]) -> Optional[float]:
+    if value is None or value == "":
+        return fallback
+    try:
+        num = round(float(value), 1)
+        return num if 0.0 <= num <= 60.0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _call_groq_json(prompt_payload: Dict[str, Any], api_key: str, model: str, timeout: int = 15) -> Dict[str, Any]:
+    body = json.dumps({
+        "model": model,
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are an expert technical recruiter evaluating a candidate's resume and application "
+                    "answers against a Job Description (JD). Respond ONLY with valid JSON matching this schema: "
+                    '{"matchScore": int (0-100), "matchedSkills": [str], "missingSkills": [str], '
+                    '"totalExperienceYears": number|null, "relevantExperienceYears": number|null, '
+                    '"experienceFit": "Strong fit"|"Exceeds target"|"Close fit"|"Below range"|"Not specified", '
+                    '"locationFit": "Aligned"|"Relocation / Domestic"|"Different location"|"Unspecified", '
+                    '"noticeFit": "Within window"|"Slightly longer"|"Long notice"|"Unspecified", '
+                    '"aiSummary": str (2-3 concise sentences for HR), '
+                    '"strengths": [str] (2-4 concrete highlights), '
+                    '"concerns": [str] (1-4 gaps or risks to verify), '
+                    '"interviewQuestions": [str] (2-3 tailored screening questions)}. '
+                    "Match semantic equivalents (e.g., Postgres/PostgreSQL, K8s/Kubernetes, JS/JavaScript). "
+                    "Do not invent skills or experience not present in the resume or answers."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(prompt_payload, ensure_ascii=False),
+            },
+        ],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        GROQ_CHAT_URL,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "HireScreen-HR/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    content = raw["choices"][0]["message"]["content"]
+    return json.loads(content)
+
+
+def _compute_rule_based_match_score(
+    application: Dict[str, Any],
+    job: Dict[str, Any],
+    resume_text: str,
+    timeline: Dict[str, Any],
+    detected_pan: str,
+) -> Dict[str, Any]:
     answers = application.get("answers") if isinstance(application.get("answers"), dict) else {}
     candidate = application.get("candidate") if isinstance(application.get("candidate"), dict) else {}
     overrides = application.get("intelligenceOverrides") if isinstance(application.get("intelligenceOverrides"), dict) else {}
-
-    resume_text = extract_resume_text(resume_path)
-    timeline = analyze_resume_timeline(resume_text)
-    detected_pan = extract_pan_from_text(resume_text)
 
     corpus_parts = [
         resume_text,
@@ -436,5 +517,92 @@ def compute_match_score(application: Dict[str, Any], job: Dict[str, Any], resume
             "activationStatus": activation_status,
             "inactiveSince": inactive_since,
             "resumeTextDetected": len(resume_text.strip()) > 0,
+            "analysisProvider": "rule-based",
+            "analysisModel": None,
+            "aiSummary": "",
+            "strengths": [],
+            "concerns": [],
+            "interviewQuestions": [],
         },
     }
+
+
+def compute_match_score(
+    application: Dict[str, Any],
+    job: Dict[str, Any],
+    resume_path: Optional[Path],
+    groq_api_key: str = "",
+    groq_model: str = "",
+) -> Dict[str, Any]:
+    """Computes matchScore & matchDetails using Groq AI when configured, falling back to deterministic scoring."""
+    resume_text = extract_resume_text(resume_path)
+    timeline = analyze_resume_timeline(resume_text)
+    detected_pan = extract_pan_from_text(resume_text)
+    baseline = _compute_rule_based_match_score(application, job, resume_text, timeline, detected_pan)
+
+    api_key = (groq_api_key or os.environ.get("GROQ_API_KEY", "")).strip()
+    model = (groq_model or os.environ.get("GROQ_MODEL", "")).strip() or DEFAULT_GROQ_MODEL
+    answers = application.get("answers") if isinstance(application.get("answers"), dict) else {}
+    if not api_key or (not resume_text.strip() and not answers):
+        return baseline
+
+    prompt_payload = {
+        "job": {
+            "title": job.get("title", ""),
+            "department": job.get("department", ""),
+            "location": job.get("location", ""),
+            "experience": job.get("experience", ""),
+            "noticePeriod": job.get("noticePeriod", ""),
+            "skills": job.get("skills") or [],
+            "description": str(job.get("description", ""))[:4000],
+        },
+        "candidate": {
+            "fullName": (application.get("candidate") or {}).get("fullName", ""),
+            "answers": answers,
+            "detectedTimeline": {
+                "parsedExperienceYears": timeline.get("parsedExperienceYears"),
+                "careerGapsSummary": timeline.get("careerGapsSummary"),
+                "activationStatus": timeline.get("activationStatus"),
+            },
+            "resumeText": resume_text[:9000],
+        },
+    }
+
+    try:
+        ai = _call_groq_json(prompt_payload, api_key, model)
+        raw_score = ai.get("matchScore")
+        score = int(round(float(raw_score))) if raw_score is not None else baseline["matchScore"]
+        score = min(100, max(0, score))
+
+        md = dict(baseline["matchDetails"])
+        matched = _clean_str_list(ai.get("matchedSkills"), limit=20)
+        missing = _clean_str_list(ai.get("missingSkills"), limit=20)
+        if matched or missing:
+            md["matchedSkills"] = matched
+            md["missingSkills"] = missing
+            total_s = len(matched) + len(missing)
+            if total_s > 0:
+                md["skillsPct"] = round(100 * len(matched) / total_s)
+
+        overrides = application.get("intelligenceOverrides") if isinstance(application.get("intelligenceOverrides"), dict) else {}
+        if overrides.get("totalExperienceYears") is None:
+            md["totalExperienceYears"] = _coerce_float(ai.get("totalExperienceYears"), md["totalExperienceYears"])
+        if overrides.get("relevantExperienceYears") is None:
+            md["relevantExperienceYears"] = _coerce_float(ai.get("relevantExperienceYears"), md["relevantExperienceYears"])
+
+        for key in ("experienceFit", "locationFit", "noticeFit"):
+            val = str(ai.get(key) or "").strip()
+            if val:
+                md[key] = val[:40]
+
+        md["meetsBenchmark"] = score >= BENCHMARK_SCORE
+        md["analysisProvider"] = "groq"
+        md["analysisModel"] = model
+        md["aiSummary"] = str(ai.get("aiSummary") or "").strip()[:800]
+        md["strengths"] = _clean_str_list(ai.get("strengths"), limit=5)
+        md["concerns"] = _clean_str_list(ai.get("concerns"), limit=5)
+        md["interviewQuestions"] = _clean_str_list(ai.get("interviewQuestions"), limit=4)
+        return {"matchScore": score, "detectedPan": detected_pan, "matchDetails": md}
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning("Groq AI scoring failed, using rule-based fallback: %s", exc)
+        return baseline

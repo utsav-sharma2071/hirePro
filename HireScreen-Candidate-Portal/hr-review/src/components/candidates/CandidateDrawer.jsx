@@ -617,6 +617,72 @@ export default function CandidateDrawer({
                       </div>
                     </div>
                   </div>
+
+                  {(matchDetails.aiSummary ||
+                    (matchDetails.strengths || []).length > 0 ||
+                    (matchDetails.concerns || []).length > 0 ||
+                    (matchDetails.interviewQuestions || []).length > 0) && (
+                    <div className="mt-4 pt-4 border-t border-[#E2E8F0] space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-caption text-caption font-semibold text-on-surface uppercase tracking-wider">
+                          AI Resume-vs-JD Analysis
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-caption text-[11px] font-semibold">
+                          {matchDetails.analysisProvider === 'groq'
+                            ? `Groq AI${matchDetails.analysisModel ? ` • ${matchDetails.analysisModel}` : ''}`
+                            : 'Rule-based'}
+                        </span>
+                      </div>
+
+                      {matchDetails.aiSummary && (
+                        <p className="font-body-medium text-body-medium text-on-surface bg-surface-container-low/60 border border-[#E2E8F0] rounded-lg p-3">
+                          {matchDetails.aiSummary}
+                        </p>
+                      )}
+
+                      {((matchDetails.strengths || []).length > 0 || (matchDetails.concerns || []).length > 0) && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {(matchDetails.strengths || []).length > 0 && (
+                            <div className="p-3 rounded-lg bg-emerald-50/50 border border-emerald-200/80">
+                              <span className="block font-caption text-caption font-semibold text-emerald-800 uppercase tracking-wider mb-1.5">
+                                Key Strengths
+                              </span>
+                              <ul className="list-disc list-inside space-y-1 font-caption text-caption text-emerald-950">
+                                {matchDetails.strengths.map((item) => (
+                                  <li key={item}>{item}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {(matchDetails.concerns || []).length > 0 && (
+                            <div className="p-3 rounded-lg bg-amber-50/50 border border-amber-200/80">
+                              <span className="block font-caption text-caption font-semibold text-amber-800 uppercase tracking-wider mb-1.5">
+                                Gaps / Risks to Probe
+                              </span>
+                              <ul className="list-disc list-inside space-y-1 font-caption text-caption text-amber-950">
+                                {matchDetails.concerns.map((item) => (
+                                  <li key={item}>{item}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {(matchDetails.interviewQuestions || []).length > 0 && (
+                        <div className="p-3 rounded-lg bg-surface-container-low/60 border border-[#E2E8F0]">
+                          <span className="block font-caption text-caption font-semibold text-secondary uppercase tracking-wider mb-1.5">
+                            Suggested Screening Questions
+                          </span>
+                          <ol className="list-decimal list-inside space-y-1 font-caption text-caption text-on-surface">
+                            {matchDetails.interviewQuestions.map((q) => (
+                              <li key={q}>{q}</li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Golden Record & Resume History */}
