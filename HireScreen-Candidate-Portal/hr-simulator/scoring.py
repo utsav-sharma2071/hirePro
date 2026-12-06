@@ -74,6 +74,16 @@ def _decode_pdf_literals(chunk: bytes) -> str:
 
 
 def _extract_pdf_text(data: bytes) -> str:
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(io.BytesIO(data))
+        pages = [(page.extract_text() or "").strip() for page in reader.pages]
+        joined = "\n".join(p for p in pages if p)
+        if joined.strip():
+            return joined
+    except Exception:
+        pass
+
     chunks: List[str] = []
     for stream_match in re.finditer(rb"stream[\r\n]+(.*?)[\r\n]*endstream", data, flags=re.DOTALL):
         stream_bytes = stream_match.group(1)
@@ -608,6 +618,18 @@ def compute_match_score(
         md["concerns"] = _clean_str_list(ai.get("concerns"), limit=5)
         md["interviewQuestions"] = _clean_str_list(ai.get("interviewQuestions"), limit=4)
         return {"matchScore": score, "detectedPan": detected_pan, "matchDetails": md}
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:200]
+        except Exception:
+            pass
+        detail = f"HTTP {exc.code}: {err_body or exc.reason}"[:240]
+        logger.warning("Groq AI scoring failed (%s), using rule-based fallback", detail)
+        baseline["matchDetails"]["analysisError"] = detail
+        return baseline
     except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        logger.warning("Groq AI scoring failed, using rule-based fallback: %s", exc)
+        detail = str(exc)[:240] or type(exc).__name__
+        logger.warning("Groq AI scoring failed (%s), using rule-based fallback", detail)
+        baseline["matchDetails"]["analysisError"] = detail
         return baseline
