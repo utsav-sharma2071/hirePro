@@ -458,11 +458,21 @@ def create_app(
     nonces = NonceCache()
     app = FastAPI(title="HireScreen HR simulator", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store = store
+    cors_origins = [
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
+        "https://hr-review-sable.vercel.app",
+    ]
+    for extra in (env.get("HR_REVIEW_URL", ""), *env.get("CORS_ORIGINS", "").split(",")):
+        origin = extra.strip().rstrip("/")
+        if origin and origin not in cors_origins:
+            cors_origins.append(origin)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:3001", "http://127.0.0.1:3001"],
+        allow_origins=cors_origins,
+        allow_origin_regex=r"https://hr-review-[a-z0-9-]+-dashingcluster\.vercel\.app",
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
         allow_headers=["Content-Type", "X-HR-Admin-Key", "Authorization"],
     )
 
