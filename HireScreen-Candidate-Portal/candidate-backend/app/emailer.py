@@ -4,8 +4,10 @@ import json
 import logging
 import smtplib
 import time
+import urllib.error
 import urllib.request
 from email.message import EmailMessage
+from email.utils import parseaddr
 from typing import Callable, List, Optional, Protocol, Sequence, Tuple
 
 from .config import Settings
@@ -147,12 +149,60 @@ class ResendMailer:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            if resp.status >= 400:
-                raise RuntimeError(f"Resend API returned {resp.status}")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(f"Resend API returned {resp.status}")
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+            raise RuntimeError(f"Resend API {exc.code}: {err_body or exc.reason}") from exc
+
+
+class BrevoMailer:
+    """HTTPS-based email delivery via Brevo API (works on Render free tier and sends to any recipient)."""
+
+    def __init__(self, settings: Settings):
+        self._api_key = settings.brevo_api_key
+        name, addr = parseaddr(settings.smtp_from)
+        self._sender = {"email": addr or "no-reply@localhost", **({"name": name} if name else {})}
+
+    def send(
+        self, to: str, subject: str, text: str, html_body: Optional[str] = None, bcc: Optional[str] = None
+    ) -> None:
+        payload: dict = {
+            "sender": self._sender,
+            "to": [{"email": to}],
+            "subject": subject,
+            "textContent": text,
+        }
+        if html_body:
+            payload["htmlContent"] = html_body
+        if bcc:
+            clean_bcc = [{"email": addr.strip()} for addr in bcc.split(",") if addr.strip()]
+            if clean_bcc:
+                payload["bcc"] = clean_bcc
+        req = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "api-key": self._api_key,
+                "Content-Type": "application/json",
+                "User-Agent": "HireScreen-Candidate/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(f"Brevo API returned {resp.status}")
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+            raise RuntimeError(f"Brevo API {exc.code}: {err_body or exc.reason}") from exc
 
 
 def build_mailer(settings: Settings) -> Mailer:
+    if settings.brevo_api_key:
+        return BrevoMailer(settings)
     if settings.resend_api_key:
         return ResendMailer(settings)
     return SmtpMailer(settings) if settings.smtp_host else ConsoleMailer()
