@@ -229,24 +229,60 @@ def _parse_date_token(token: str, current_idx: int) -> Tuple[Optional[int], bool
     return None, False
 
 
-def analyze_resume_timeline(text: str, now_dt: Optional[datetime] = None) -> Dict[str, Any]:
-    """Extracts work date ranges, career gaps (months/years), and activation status from resume text."""
-    now_dt = now_dt or datetime.now(timezone.utc)
-    current_idx = _ym_to_idx(now_dt.year, now_dt.month)
+def _extract_work_experience_text(text: str) -> Tuple[str, bool]:
+    """Isolates work/internship section lines so education or project dates don't inflate gaps."""
+    exp_lines: List[str] = []
+    in_exp = False
+    found_header = False
+    for raw_line in (text or "").splitlines():
+        upper = raw_line.strip().upper()
+        if re.search(r"^(WORK\s+EXPERIENCE|PROFESSIONAL\s+EXPERIENCE|EXPERIENCE|INTERNSHIPS?|EMPLOYMENT|CAREER\s+HISTORY)\b", upper):
+            in_exp = True
+            found_header = True
+            continue
+        if in_exp and re.search(r"^(EDUCATION|ACADEMIC|PROJECTS?|KEY\s+SKILLS|TECHNICAL\s+SKILLS|SKILLS|CERTIFICATIONS?|ACHIEVEMENTS?|PERSONAL\s+DETAILS|LANGUAGES)\b", upper):
+            in_exp = False
+            continue
+        if in_exp:
+            exp_lines.append(raw_line)
+    return "\n".join(exp_lines), found_header
 
-    date_tok = r"(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:19|20)\d{2}|\d{1,2}/(?:19|20)\d{2}|(?:19|20)\d{2})"
-    end_tok = rf"(?:{date_tok}|present|current|now|till date|ongoing)"
-    range_re = re.compile(rf"({date_tok})\s*(?:-|–|—|to)\s*({end_tok})", flags=re.IGNORECASE)
 
-    intervals: List[Tuple[int, int, bool]] = []
-    for match in range_re.finditer(text or ""):
-        s_idx, _ = _parse_date_token(match.group(1), current_idx)
-        e_idx, is_present = _parse_date_token(match.group(2), current_idx)
-        if s_idx is not None and e_idx is not None and s_idx <= e_idx <= current_idx:
-            # Avoid absurd 50+ year spans (e.g. phone numbers or IDs)
-            if e_idx - s_idx <= 480 and s_idx >= _ym_to_idx(1980, 1):
-                intervals.append((s_idx, e_idx, is_present))
+def compute_career_gap(last_working_date: str, today: Optional[datetime] = None) -> Dict[str, Any]:
+    """Gap between last working day and today (calculated in Python, not by the LLM)."""
+    today = today or datetime.now(timezone.utc)
+    val = str(last_working_date or "").strip()
 
+    if not val or val.lower() in ("n/a", "na", "none", "fresher"):
+        return {"months": None, "display": "N/A (Fresher / No experience)", "inactiveSince": None, "isActive": True}
+    if val.lower() in ("present", "current", "now", "till date", "ongoing", "currently working"):
+        return {"months": 0, "display": "No Gap (Currently Employed)", "inactiveSince": None, "isActive": True}
+
+    dt = None
+    for fmt in ("%Y-%m", "%b %Y", "%B %Y", "%m/%Y"):
+        try:
+            dt = datetime.strptime(val, fmt)
+            break
+        except ValueError:
+            continue
+    if dt is None and re.fullmatch(r"(19|20)\d{2}", val):
+        dt = datetime(int(val), 12, 1)
+    if not dt:
+        return {"months": None, "display": "Unknown", "inactiveSince": None, "isActive": True}
+
+    months = max(0, (today.year - dt.year) * 12 + (today.month - dt.month))
+    inactive_since = _idx_to_label(_ym_to_idx(dt.year, dt.month))
+    if months == 0:
+        display = "No Gap"
+    elif months < 12:
+        display = f"{months} Month{'s' if months > 1 else ''}"
+    else:
+        y, m = divmod(months, 12)
+        display = f"{y} Yr{'s' if y > 1 else ''}" + (f" {m} Mo{'s' if m > 1 else ''}" if m else "")
+    return {"months": months, "display": display, "inactiveSince": inactive_since, "isActive": months < 3}
+
+
+def _timeline_from_intervals(intervals: List[Tuple[int, int, bool]], current_idx: int) -> Dict[str, Any]:
     if not intervals:
         return {
             "parsedExperienceYears": None,
@@ -284,7 +320,7 @@ def analyze_resume_timeline(text: str, now_dt: Optional[datetime] = None) -> Dic
 
     latest_end = merged[-1][1]
     latest_present = bool(merged[-1][2])
-    months_since_last = current_idx - latest_end
+    months_since_last = max(0, current_idx - latest_end)
     if not latest_present and months_since_last >= 3:
         activation_status = "Inactive"
         inactive_since = _idx_to_label(latest_end)
@@ -309,6 +345,33 @@ def analyze_resume_timeline(text: str, now_dt: Optional[datetime] = None) -> Dic
         "activationStatus": activation_status,
         "inactiveSince": inactive_since,
     }
+
+
+def analyze_resume_timeline(text: str, now_dt: Optional[datetime] = None) -> Dict[str, Any]:
+    """Extracts work date ranges (isolated from education), career gaps, and activation status."""
+    now_dt = now_dt or datetime.now(timezone.utc)
+    current_idx = _ym_to_idx(now_dt.year, now_dt.month)
+
+    work_text, found_header = _extract_work_experience_text(text or "")
+    target_text = work_text if found_header else (text or "")
+    if not found_header and re.search(r"\b(student|fresher|pursuing|persuing)\b", text or "", re.IGNORECASE):
+        # Student/fresher resume without a Work Experience section: don't treat college degree dates as gaps
+        return _timeline_from_intervals([], current_idx)
+
+    date_tok = r"(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:19|20)\d{2}|\d{1,2}/(?:19|20)\d{2}|(?:19|20)\d{2})"
+    end_tok = rf"(?:{date_tok}|present|current|now|till date|ongoing)"
+    range_re = re.compile(rf"({date_tok})\s*(?:-|–|—|to)\s*({end_tok})", flags=re.IGNORECASE)
+
+    intervals: List[Tuple[int, int, bool]] = []
+    for match in range_re.finditer(target_text):
+        s_idx, _ = _parse_date_token(match.group(1), current_idx)
+        e_idx, is_present = _parse_date_token(match.group(2), current_idx)
+        if s_idx is not None and e_idx is not None and s_idx <= e_idx <= current_idx:
+            # Avoid absurd 50+ year spans (e.g. phone numbers or IDs)
+            if e_idx - s_idx <= 480 and s_idx >= _ym_to_idx(1980, 1):
+                intervals.append((s_idx, e_idx, is_present))
+
+    return _timeline_from_intervals(intervals, current_idx)
 
 
 def extract_pan_from_text(text: str) -> str:
@@ -395,6 +458,8 @@ def _call_groq_json(prompt_payload: Dict[str, Any], api_key: str, model: str, ti
         '"experienceFit": "Strong fit"|"Exceeds target"|"Close fit"|"Below range"|"Not specified", '
         '"locationFit": "Aligned"|"Relocation / Domestic"|"Different location"|"Unspecified", '
         '"noticeFit": "Within window"|"Slightly longer"|"Long notice"|"Unspecified", '
+        '"lastWorkingDate": "YYYY-MM"|"Present"|"N/A" (end date of most recent job/internship ONLY, excluding education), '
+        '"workPeriods": [{"start": "YYYY-MM", "end": "YYYY-MM"|"Present"}] (work/internship tenures ONLY, excluding education), '
         '"aiSummary": str (2-3 concise sentences for HR), '
         '"strengths": [str] (2-4 concrete highlights), '
         '"concerns": [str] (1-4 gaps or risks to verify), '
@@ -681,6 +746,51 @@ def compute_match_score(
             val = str(ai.get(key) or "").strip()
             if val:
                 md[key] = val[:40]
+
+        # Recalculate career gaps & activation status in Python from AI-extracted work periods / lastWorkingDate
+        now_dt = datetime.now(timezone.utc)
+        current_idx = _ym_to_idx(now_dt.year, now_dt.month)
+        ai_periods = ai.get("workPeriods")
+        if isinstance(ai_periods, list) and ai_periods:
+            ai_intervals: List[Tuple[int, int, bool]] = []
+            for wp in ai_periods:
+                if not isinstance(wp, dict):
+                    continue
+                s_idx, _ = _parse_date_token(str(wp.get("start") or ""), current_idx)
+                e_idx, is_pres = _parse_date_token(str(wp.get("end") or ""), current_idx)
+                if s_idx is not None and e_idx is not None and s_idx <= e_idx <= current_idx and (e_idx - s_idx <= 480):
+                    ai_intervals.append((s_idx, e_idx, is_pres))
+            if ai_intervals:
+                ai_tl = _timeline_from_intervals(ai_intervals, current_idx)
+                md["careerGaps"] = ai_tl["careerGaps"]
+                md["totalGapMonths"] = ai_tl["totalGapMonths"]
+                if not str(overrides.get("careerGapsSummary") or "").strip():
+                    md["careerGapsSummary"] = ai_tl["careerGapsSummary"]
+                if not str(overrides.get("activationStatus") or "").strip():
+                    md["activationStatus"] = ai_tl["activationStatus"]
+                if "inactiveSince" not in overrides:
+                    md["inactiveSince"] = ai_tl["inactiveSince"]
+        elif ai.get("lastWorkingDate") is not None:
+            gap_info = compute_career_gap(str(ai.get("lastWorkingDate") or ""), today=now_dt)
+            if gap_info["months"] is None or gap_info["months"] == 0:
+                md["careerGaps"] = []
+                md["totalGapMonths"] = 0
+                if not str(overrides.get("careerGapsSummary") or "").strip():
+                    md["careerGapsSummary"] = gap_info["display"] if gap_info["months"] is None else "None detected"
+                if not str(overrides.get("activationStatus") or "").strip():
+                    md["activationStatus"] = "Active"
+                if "inactiveSince" not in overrides:
+                    md["inactiveSince"] = None
+            elif gap_info["months"] >= 3:
+                g_label = _format_months(gap_info["months"])
+                md["careerGaps"] = [{"from": gap_info["inactiveSince"], "to": "Present", "months": gap_info["months"], "label": g_label}]
+                md["totalGapMonths"] = gap_info["months"]
+                if not str(overrides.get("careerGapsSummary") or "").strip():
+                    md["careerGapsSummary"] = f"{g_label} (1 gap)"
+                if not str(overrides.get("activationStatus") or "").strip():
+                    md["activationStatus"] = "Inactive"
+                if "inactiveSince" not in overrides:
+                    md["inactiveSince"] = gap_info["inactiveSince"]
 
         md["meetsBenchmark"] = score >= BENCHMARK_SCORE
         md["analysisProvider"] = "groq"

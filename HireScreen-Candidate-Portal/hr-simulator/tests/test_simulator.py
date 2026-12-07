@@ -665,3 +665,27 @@ def test_hr_bulk_upload_resumes(tmp_path):
     assert "Python" in ok_item["extractedSkills"]
     bad_item = next(r for r in body["results"] if not r["ok"])
     assert "PDF or DOCX" in bad_item["error"]
+
+
+def test_career_gap_ignores_education_and_uses_python_math():
+    from datetime import datetime, timezone
+    import scoring
+
+    resume_txt = (
+        "WORK EXPERIENCE\n"
+        "Software Intern, Acme Labs | Jan 2026 - Present\n"
+        "EDUCATION\n"
+        "B.Tech Computer Science | 2023 - 2027\n"
+        "Class XII | 2021 - 2023\n"
+    )
+    tl = scoring.analyze_resume_timeline(resume_txt, now_dt=datetime(2026, 12, 1, tzinfo=timezone.utc))
+    assert tl["careerGaps"] == []
+    assert tl["careerGapsSummary"] == "None detected"
+    assert tl["activationStatus"] == "Active"
+
+    assert scoring.compute_career_gap("Present")["months"] == 0
+    assert scoring.compute_career_gap("N/A")["months"] is None
+    g = scoring.compute_career_gap("2026-06", today=datetime(2026, 12, 1, tzinfo=timezone.utc))
+    assert g["months"] == 6
+    assert g["display"] == "6 Months"
+    assert g["isActive"] is False
